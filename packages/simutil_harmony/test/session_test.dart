@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -6,14 +5,11 @@ import 'package:simutil_core/simutil_core.dart';
 import 'package:simutil_harmony/simutil_harmony.dart';
 import 'package:test/test.dart';
 
-/// A [HarmonyDeviceService] with only the calls the sessions make.
+/// A [HarmonyDeviceService] with only the calls the input path makes.
 class _FakeService implements HarmonyDeviceService {
-  _FakeService({this.size = (2, 2), this.jpeg});
+  _FakeService({this.size = (2, 2)});
 
   final (int, int) size;
-
-  /// Written to the local file on [receiveFile] when set.
-  final Uint8List? jpeg;
   final taps = <(int, int)>[];
   final swipes = <(int, int, int, int)>[];
   final keys = <String>[];
@@ -28,15 +24,6 @@ class _FakeService implements HarmonyDeviceService {
   @override
   Future<CommandResult> shell(String deviceId, List<String> command) async =>
       const CommandResult(stdout: '', stderr: '', exitCode: 0);
-
-  @override
-  Future<void> receiveFile({
-    required String deviceId,
-    required String remote,
-    required String local,
-  }) async {
-    if (jpeg case final bytes?) await File(local).writeAsBytes(bytes);
-  }
 
   @override
   Future<void> tap(String deviceId, int x, int y) async => taps.add((x, y));
@@ -59,6 +46,75 @@ class _FakeService implements HarmonyDeviceService {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnsupportedError('${invocation.memberName} is not faked');
+}
+
+/// The shared input plumbing without touching a device.
+class _TestSession extends HarmonySessionBase {
+  _TestSession(HarmonyDeviceService service)
+    : super(deviceId: 'device', service: service);
+
+  @override
+  Future<void> start() async {}
+
+  @override
+  Future<void> stop() async => markStopped();
+}
+
+List<int> _varint(int value) {
+  final bytes = <int>[];
+  while (value >= 0x80) {
+    bytes.add((value & 0x7f) | 0x80);
+    value >>= 7;
+  }
+  bytes.add(value);
+  return bytes;
+}
+
+List<int> _bytesField(int number, List<int> payload) => [
+  ..._varint((number << 3) | 2),
+  ..._varint(payload.length),
+  ...payload,
+];
+
+List<int> _intField(int number, int value) => [
+  ..._varint(number << 3),
+  ..._varint(value),
+];
+
+List<int> _paramBytes(List<int> bytes) => _bytesField(5, bytes);
+
+/// A `ReplyMessage` with the payload map entries the daemon sends.
+Uint8List _reply({
+  int replyType = 0,
+  int? flags,
+  int? pts,
+  int? length,
+  List<int>? data,
+}) {
+  final message = <int>[
+    if (replyType != 0) ..._intField(2, replyType),
+    if (data != null)
+      ..._bytesField(
+        3,
+        _bytesField(1, 'data'.codeUnits) + _bytesField(2, _paramBytes(data)),
+      ),
+    if (flags != null)
+      ..._bytesField(
+        3,
+        _bytesField(1, 'flags'.codeUnits) + _bytesField(2, _intField(1, flags)),
+      ),
+    if (pts != null)
+      ..._bytesField(
+        3,
+        _bytesField(1, 'pts'.codeUnits) + _bytesField(2, _intField(1, pts)),
+      ),
+    if (length != null)
+      ..._bytesField(
+        3,
+        _bytesField(1, 'len'.codeUnits) + _bytesField(2, _intField(1, length)),
+      ),
+  ];
+  return Uint8List.fromList(message);
 }
 
 void main() {
@@ -160,23 +216,67 @@ void main() {
     });
   });
 
-  group('parseJpegSize', () {
-    Uint8List jpeg(int width, int height) {
-      final bytes = BytesBuilder()
-        ..add([0xff, 0xd8])
-        ..add([0xff, 0xc0, 0x00, 0x11, 0x08])
-        ..add([height >> 8, height & 0xff, width >> 8, width & 0xff])
-        ..add([0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-      return bytes.toBytes();
-    }
-
-    test('reads the frame size', () {
-      expect(parseJpegSize(jpeg(1320, 2232)), (1320, 2232));
+  group('parseHarmonyReply', () {
+    test('reads the payload map', () {
+      final reply = parseHarmonyReply(
+        _reply(flags: 2, pts: 1796349614729, length: 4, data: [0, 0, 0, 1]),
+      );
+      expect(reply.flags, 2);
+      expect(reply.pts, 1796349614729);
+      expect(reply.length, 4);
+      expect(reply.data, [0, 0, 0, 1]);
+      expect(reply.replyType, 0);
     });
 
-    test('rejects other data', () {
-      expect(parseJpegSize(Uint8List.fromList([1, 2, 3])), isNull);
-      expect(parseJpegSize(Uint8List.fromList([0xff, 0xd8])), isNull);
+    test('ignores unknown fields', () {
+      final bytes = Uint8List.fromList([
+        ..._bytesField(1, 'legacy'.codeUnits),
+        ..._intField(2, 3),
+        ..._intField(9, 1),
+      ]);
+      final reply = parseHarmonyReply(bytes);
+      expect(reply.replyType, 3);
+      expect(reply.data, isNull);
+    });
+  });
+
+  group('HarmonyVideoAssembler', () {
+    test('prefixes SPS/PPS to key frames and passes deltas through', () {
+      final assembler = HarmonyVideoAssembler();
+      final config = Uint8List.fromList([0, 0, 0, 1, 0x67]);
+      final key = Uint8List.fromList([0, 0, 0, 1, 0x65]);
+      final delta = Uint8List.fromList([0, 0, 0, 1, 0x61]);
+
+      expect(
+        assembler.add((
+          replyType: 0,
+          data: config,
+          flags: harmonyConfigFlag,
+          pts: 0,
+          length: config.length,
+        )),
+        isNull,
+      );
+      expect(
+        assembler.add((
+          replyType: 0,
+          data: key,
+          flags: harmonyKeyFrameFlag,
+          pts: 0,
+          length: key.length,
+        )),
+        [...config, ...key],
+      );
+      expect(
+        assembler.add((
+          replyType: 0,
+          data: delta,
+          flags: 0,
+          pts: 0,
+          length: delta.length,
+        )),
+        delta,
+      );
     });
   });
 
@@ -187,44 +287,12 @@ void main() {
     });
   });
 
-  group('HarmonyDeviceSession', () {
-    test('streams JPEG screenshots and reports its size', () async {
-      final jpeg = Uint8List.fromList([
-        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, //
-        0x00, 0x02, 0x00, 0x02, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      ]);
-      final service = _FakeService(size: (2, 2), jpeg: jpeg);
-      final session = HarmonyDeviceSession(
-        deviceId: 'device',
-        service: service,
-        frameInterval: const Duration(milliseconds: 1),
-      );
-      final statuses = <SessionStatus>[];
-      session.statusChanges.listen(statuses.add);
-      final frames = <Uint8List>[];
-      final sub = session.video.listen(frames.add);
-      addTearDown(() => sub.cancel());
-
-      await session.start();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-
-      expect(frames, isNotEmpty);
-      expect(session.status, isA<SessionLive>());
-      expect((session.status as SessionLive).width, 2);
-      await session.stop();
-      expect(statuses.whereType<SessionLive>(), isNotEmpty);
-    });
-
+  group('HarmonySessionBase', () {
     test('taps on release and swipes when the pointer moved', () async {
       final service = _FakeService(size: (100, 200));
-      final session = HarmonyDeviceSession(
-        deviceId: 'device',
-        service: service,
-        frameInterval: const Duration(seconds: 10),
-      );
-      await session.start();
-
-      session
+      _TestSession(service)
+        ..width = 100
+        ..height = 200
         ..touch(TouchPhase.down, 0.1, 0.2)
         ..touch(TouchPhase.up, 0.1, 0.2)
         ..touch(TouchPhase.down, 0.1, 0.2)
@@ -238,14 +306,10 @@ void main() {
       expect(service.swipes, [(10, 40, 50, 120)]);
       expect(service.keys, ['back']);
       expect(service.texts, ['hi']);
-      await session.stop();
     });
 
     test('recording is not supported', () {
-      final session = HarmonyDeviceSession(
-        deviceId: 'device',
-        service: _FakeService(),
-      );
+      final session = _TestSession(_FakeService());
       expect(session.isRecording, isFalse);
       expect(
         () => session.startRecording('/tmp/x.mp4'),

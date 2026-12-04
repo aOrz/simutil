@@ -156,6 +156,42 @@ abstract interface class HarmonyDeviceService implements DeviceService {
 
   /// `hdc tconn <host> -remove`.
   Future<bool> disconnect(String host);
+
+  /// Removes the forward created by [forwardPort] on [localPort]; pass the
+  /// same [remoteNode] so `hdc` matches the rule.
+  Future<bool> removeForwardPort({
+    String? deviceId,
+    required int localPort,
+    String? remoteNode,
+  });
+
+  /// Screen-casting extension builds in DevEco's `hosScrcpy-*.jar` that may
+  /// work on [deviceId], newest first.
+  ///
+  /// The family is chosen from the device's `uitest --version`, the same way
+  /// DevEco does: `uitest` 6.0.2.1 and newer use the
+  /// `libscrcpy_server_unix_*` builds, older ones the `libscrcpy_server*`
+  /// builds. Callers try each candidate in turn until the daemon serves
+  /// frames, because a build can load on a device without working.
+  ///
+  /// [jarPath] overrides the jar (default: the newest `hosScrcpy-*.jar` under
+  /// DevEco Studio, or `SIMUTIL_HOSSCRCPY_JAR`).
+  Future<List<String>> screenCastingLibraries(
+    String deviceId, {
+    String? jarPath,
+  });
+
+  /// Pushes a screen-casting extension build by jar [entry] and returns its
+  /// device path (`/data/local/tmp/libscreen_casting.z.so`).
+  ///
+  /// Pass one of [screenCastingLibraries]; `agent.so` is pushed too when the
+  /// device has none. The proprietary library stays on the device and is
+  /// never bundled with SimUtil.
+  Future<String> pushScreenCastingLibrary(
+    String deviceId, {
+    String? jarPath,
+    String? entry,
+  });
 }
 
 /// Files that hold an emulator instance's mutable state; wiping them is the
@@ -1094,6 +1130,219 @@ class _HarmonyDeviceService implements HarmonyDeviceService {
           ? (success ? 'Connected to $host' : 'Failed')
           : output,
     );
+  }
+
+  @override
+  Future<bool> removeForwardPort({
+    String? deviceId,
+    required int localPort,
+    String? remoteNode,
+  }) async {
+    final key = deviceId == null ? null : await hdcKeyFor(deviceId);
+    final result = await _hdc([
+      'fport',
+      'rm',
+      'tcp:$localPort',
+      ?remoteNode,
+    ], deviceId: key);
+    return _succeeded(result);
+  }
+
+  @override
+  Future<List<String>> screenCastingLibraries(
+    String deviceId, {
+    String? jarPath,
+  }) async {
+    final jar = _requireJar(jarPath);
+    final key = await hdcKeyFor(deviceId);
+    final versionResult = await _hdc(
+      ['shell', '/system/bin/uitest', '--version'],
+      deviceId: key,
+      swallowErrors: true,
+    );
+    final version = RegExp(
+      r'\d+(?:\.\d+)+',
+    ).firstMatch(_combined(versionResult))?.group(0);
+    final unix = _atLeastVersion(version, const [6, 0, 2, 1]);
+    final listing = await _exec.run(
+      'unzip',
+      arguments: ['-l', jar],
+      timeout: const Duration(seconds: 30),
+    );
+    if (!listing.success) {
+      throw StateError('Could not list $jar: ${_combined(listing)}');
+    }
+    final sizes = <String, int>{};
+    final entries = <String>[];
+    final line = RegExp(r'^\s*(\d+)\s+\S+\s+\S+\s+(libscrcpy\S+\.z\.so)\s*$');
+    for (final raw in listing.stdout.split('\n')) {
+      final match = line.firstMatch(raw);
+      if (match == null) continue;
+      final entry = match.group(2)!;
+      sizes[entry] = int.parse(match.group(1)!);
+      if (entry.contains('libscrcpy_server_unix_') == unix) {
+        entries.add(entry);
+      }
+    }
+    entries.sort((a, b) => _compareEntries(b, a));
+    // DevEco keeps the build it pushed on the device; preferring the build
+    // whose size matches the device's copy avoids a failed attempt first.
+    final installed = await _hdc(
+      ['shell', 'wc', '-c', '/data/local/tmp/libscreen_casting.z.so'],
+      deviceId: key,
+      swallowErrors: true,
+    );
+    final installedSize = int.tryParse(
+      RegExp(r'\d+').firstMatch(installed.stdout)?.group(0) ?? '',
+    );
+    final match = entries.indexWhere((entry) => sizes[entry] == installedSize);
+    if (match > 0) entries.insert(0, entries.removeAt(match));
+    return entries;
+  }
+
+  @override
+  Future<String> pushScreenCastingLibrary(
+    String deviceId, {
+    String? jarPath,
+    String? entry,
+  }) async {
+    final jar = _requireJar(jarPath);
+    final key = await hdcKeyFor(deviceId);
+    final variants = entry == null
+        ? await screenCastingLibraries(deviceId, jarPath: jar)
+        : [entry];
+    if (variants.isEmpty) {
+      throw StateError(
+        'DevEco Studio has no screen-casting build for this device; update '
+        'DevEco Studio.',
+      );
+    }
+    const remote = '/data/local/tmp/libscreen_casting.z.so';
+    final temp = await Directory.systemTemp.createTemp('simutil_harmony_so');
+    try {
+      for (final variant in variants) {
+        final extracted = await _exec.run(
+          'unzip',
+          arguments: ['-o', '-j', jar, variant, '-d', temp.path],
+          timeout: const Duration(seconds: 30),
+        );
+        final local = File('${temp.path}/${variant.split('/').last}');
+        if (!extracted.success || !local.existsSync()) {
+          throw StateError(
+            'Could not read $variant from $jar: '
+            '${extracted.stderr.isNotEmpty ? extracted.stderr : extracted.stdout}',
+          );
+        }
+        // A build pushed by DevEco may not be writable for `file send`;
+        // DevEco removes it first for the same reason.
+        await _hdc(
+          ['shell', 'rm', '-f', remote],
+          deviceId: key,
+          swallowErrors: true,
+        );
+        await sendFile(deviceId: key, local: local.path, remote: remote);
+        break;
+      }
+      await _pushAgentIfMissing(key, jar, temp.path);
+      return remote;
+    } finally {
+      await temp.delete(recursive: true);
+    }
+  }
+
+  String _requireJar(String? jarPath) {
+    final jar = jarPath ?? _scrcpyJar();
+    if (jar == null) {
+      throw StateError(
+        'DevEco Studio is needed for HarmonyOS screen mirroring: its '
+        'hosScrcpy jar was not found. Set SIMUTIL_HOSSCRCPY_JAR to a '
+        'hosScrcpy-*.jar.',
+      );
+    }
+    return jar;
+  }
+
+  /// Whether a dotted [version] such as `7.0.0.1` is at least [minimum].
+  static bool _atLeastVersion(String? version, List<int> minimum) {
+    if (version == null) return minimum[0] <= 6;
+    final parts = version
+        .split('.')
+        .map((part) => int.tryParse(part) ?? 0)
+        .toList();
+    for (var i = 0; i < 4; i++) {
+      final value = i < parts.length ? parts[i] : 0;
+      final wanted = i < minimum.length ? minimum[i] : 0;
+      if (value != wanted) return value > wanted;
+    }
+    return true;
+  }
+
+  /// Orders `libscrcpy_server_unix_<version>-<date>.z.so` entries so that the
+  /// newest build sorts last; DevEco tries the newest build first.
+  static int _compareEntries(String a, String b) {
+    final pattern = RegExp(r'_(\d+(?:\.\d+)*)-(\d+)\.z\.so$');
+    final left = pattern.firstMatch(a);
+    final right = pattern.firstMatch(b);
+    if (left == null || right == null) return a.compareTo(b);
+    final leftVersion = left.group(1)!.split('.').map(int.parse).toList();
+    final rightVersion = right.group(1)!.split('.').map(int.parse).toList();
+    for (var i = 0; i < leftVersion.length && i < rightVersion.length; i++) {
+      if (leftVersion[i] != rightVersion[i]) {
+        return leftVersion[i].compareTo(rightVersion[i]);
+      }
+    }
+    final length = leftVersion.length.compareTo(rightVersion.length);
+    if (length != 0) return length;
+    return left.group(2)!.compareTo(right.group(2)!);
+  }
+
+  /// Pushes `agent.so` when the device has none; `uitest` loads it for the
+  /// extension's process.
+  Future<void> _pushAgentIfMissing(String key, String jar, String temp) async {
+    const remote = '/data/local/tmp/agent.so';
+    final present = await _hdc(
+      ['shell', 'ls', remote],
+      deviceId: key,
+      swallowErrors: true,
+    );
+    if (present.success && present.stdout.contains(remote)) return;
+    const entry = 'uitest_agent_1.2.6.so';
+    final extracted = await _exec.run(
+      'unzip',
+      arguments: ['-o', '-j', jar, entry, '-d', temp],
+      timeout: const Duration(seconds: 30),
+    );
+    if (!extracted.success) return;
+    final local = File('$temp/$entry');
+    if (!local.existsSync()) return;
+    await sendFile(deviceId: key, local: local.path, remote: remote);
+  }
+
+  /// DevEco's screen-mirroring jar, newest version first.
+  String? _scrcpyJar() {
+    final override = _env['SIMUTIL_HOSSCRCPY_JAR'];
+    if (override != null && _pathExists(override)) return override;
+    const directory =
+        '/Applications/DevEco-Studio.app/Contents/plugins/screen-mirroring/lib';
+    try {
+      final jars =
+          Directory(directory)
+              .listSync()
+              .whereType<File>()
+              .where((f) => f.path.endsWith('.jar'))
+              .where(
+                (f) => f.path
+                    .split('/')
+                    .last
+                    .toLowerCase()
+                    .startsWith('hosscrcpy'),
+              )
+              .toList()
+            ..sort((a, b) => b.path.compareTo(a.path));
+      return jars.firstOrNull?.path;
+    } on FileSystemException {
+      return null;
+    }
   }
 
   @override

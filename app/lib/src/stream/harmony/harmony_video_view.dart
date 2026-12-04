@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
 import 'package:simutil_core/simutil_core.dart';
@@ -112,16 +111,15 @@ class _HarmonyEmulatorVideoViewState extends State<HarmonyEmulatorVideoView> {
   }
 }
 
-/// Shows a [HarmonyDeviceSession]'s JPEG screenshots.
+/// Decodes a [HarmonyDeviceSession]'s H.264 feed into a texture.
 ///
-/// Physical HarmonyOS devices are polled through `snapshot_display`, so this
-/// is a preview (a few frames per second) rendered as decoded images rather
-/// than a native video texture.
+/// The frame format is the same as scrcpy's (Annex-B access units, key
+/// frames prefixed with SPS/PPS), so it reuses [H264Decoder].
 class HarmonyDeviceVideoView extends StatefulWidget {
   /// Shows [session]'s screen.
   const HarmonyDeviceVideoView({super.key, required this.session});
 
-  /// The session whose screen is shown.
+  /// The session whose video is decoded.
   final HarmonyDeviceSession session;
 
   @override
@@ -129,70 +127,38 @@ class HarmonyDeviceVideoView extends StatefulWidget {
 }
 
 class _HarmonyDeviceVideoViewState extends State<HarmonyDeviceVideoView> {
+  H264Decoder? _decoder;
   StreamSubscription<Uint8List>? _video;
-  ui.Image? _image;
-  bool _decoding = false;
-  Uint8List? _pending;
-  int _shown = 0;
-  bool _disposed = false;
-  Future<int> _counter() async => _shown;
 
   @override
   void initState() {
     super.initState();
-    setFrameCounter(widget.session, _counter);
-    _video = widget.session.video.listen(_receive);
+    _open();
   }
 
-  void _receive(Uint8List bytes) {
-    if (_decoding) {
-      // Decoding is slower than capture; keep only the newest frame.
-      _pending = bytes;
-      return;
-    }
-    unawaited(_decode(bytes));
-  }
-
-  Future<void> _decode(Uint8List bytes) async {
-    _decoding = true;
-    try {
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
-      if (_disposed) {
-        frame.image.dispose();
-        return;
-      }
-      final previous = _image;
-      setState(() {
-        _image = frame.image;
-        _shown += 1;
-      });
-      previous?.dispose();
-    } catch (_) {
-      // A torn JPEG is skipped; the next capture replaces it.
-    } finally {
-      _decoding = false;
-      final pending = _pending;
-      _pending = null;
-      if (pending != null && !_disposed) unawaited(_decode(pending));
-    }
+  Future<void> _open() async {
+    final decoder = await H264Decoder.create();
+    if (!mounted) return unawaited(decoder.dispose());
+    setState(() => _decoder = decoder);
+    setFrameCounter(widget.session, decoder.framesShown);
+    _video = widget.session.video.listen(
+      (frame) =>
+          decoder.decode(frame, onKeyFrameNeeded: widget.session.requestKeyFrame),
+    );
   }
 
   @override
   void dispose() {
-    _disposed = true;
-    removeFrameCounter(widget.session, _counter);
+    removeFrameCounter(widget.session, _decoder?.framesShown ?? () async => 0);
     unawaited(_video?.cancel());
-    _image?.dispose();
+    _decoder?.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => switch (_image) {
-    final image? => RawImage(
-      image: image,
-      fit: BoxFit.fill,
+  Widget build(BuildContext context) => switch (_decoder) {
+    final decoder? => Texture(
+      textureId: decoder.textureId,
       filterQuality: FilterQuality.low,
     ),
     null => const ColoredBox(color: Color(0xFF000000)),

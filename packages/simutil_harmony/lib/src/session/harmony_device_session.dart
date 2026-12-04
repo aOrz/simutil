@@ -5,58 +5,31 @@ import 'dart:typed_data';
 import 'package:simutil_core/simutil_core.dart';
 import 'package:simutil_harmony/src/harmony_device_service.dart';
 import 'package:simutil_harmony/src/session/harmony_emulator_session.dart';
+import 'package:simutil_harmony/src/session/harmony_scrcpy_client.dart';
 
-/// Reads the pixel size from a JPEG's start-of-frame marker.
+/// Streams a HarmonyOS phone or tablet over `hdc` and the screen-casting
+/// extension DevEco Studio's mirroring uses.
 ///
-/// Returns null when [bytes] is not a JPEG with a readable frame header.
-(int, int)? parseJpegSize(Uint8List bytes) {
-  if (bytes.length < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) return null;
-  var offset = 2;
-  while (offset + 9 < bytes.length) {
-    if (bytes[offset] != 0xff) return null;
-    final marker = bytes[offset + 1];
-    offset += 2;
-    if (marker == 0xd8 ||
-        marker == 0xd9 ||
-        (marker >= 0xd0 && marker <= 0xd7)) {
-      continue;
-    }
-    final length = (bytes[offset] << 8) | bytes[offset + 1];
-    if (length < 2) return null;
-    // SOF0..SOF15, except the DHT/JPG/DAC markers in the same range.
-    if (marker >= 0xc0 &&
-        marker <= 0xcf &&
-        marker != 0xc4 &&
-        marker != 0xc8 &&
-        marker != 0xcc) {
-      final height = (bytes[offset + 3] << 8) | bytes[offset + 4];
-      final width = (bytes[offset + 5] << 8) | bytes[offset + 6];
-      if (width == 0 || height == 0) return null;
-      return (width, height);
-    }
-    offset += length;
-  }
-  return null;
-}
-
-/// Streams a HarmonyOS phone or tablet over `hdc`.
-///
-/// The DevEco screen-mirroring daemon's gRPC/H.264 link is not reachable
-/// from a normal `hdc` session yet (see `docs/ai/harmony-streaming.md`), so
-/// this session polls the device's own JPEG screenshots through
-/// `snapshot_display`. It is a preview at a few frames per second, not the
-/// emulator's full-rate shared-memory stream, but input, size and frames all
-/// go through the same [DeviceSession] the app already drives.
+/// `start` pushes DevEco's `libscreen_casting.z.so` to the device, starts the
+/// `uitest` extension daemon, forwards its `scrcpy_grpc_socket` and connects
+/// to `ScrcpyService.onStart`. The server sends H.264 Annex-B access units
+/// (SPS/PPS configuration, then an IDR key frame, then deltas), which [video]
+/// exposes for `H264Decoder`. Input still goes through `uitest uiInput`.
 abstract interface class HarmonyDeviceSession implements DeviceSession {
   /// Creates a session for a physical HarmonyOS [deviceId].
   factory HarmonyDeviceSession({
     required String deviceId,
     required HarmonyDeviceService service,
-    Duration? frameInterval,
+    int? frameRate,
+    int? bitRate,
   }) = _HarmonyDeviceSession;
 
-  /// JPEG screenshots of the device screen, newest last.
+  /// H.264 Annex-B access units, key frames prefixed with SPS/PPS. A late
+  /// listener first receives the latest key frame.
   Stream<Uint8List> get video;
+
+  /// Asks the device for a fresh key frame.
+  void requestKeyFrame();
 
   /// Types [text] on the device.
   void typeText(String text);
@@ -67,32 +40,31 @@ class _HarmonyDeviceSession extends HarmonySessionBase
   _HarmonyDeviceSession({
     required super.deviceId,
     required super.service,
-    Duration? frameInterval,
-  }) : frameInterval = frameInterval ?? const Duration(milliseconds: 150);
+    int? frameRate,
+    int? bitRate,
+  }) : frameRate = frameRate ?? 60,
+       bitRate = bitRate ?? (30 << 20);
 
-  /// Pause between two screenshots; a capture round trip takes most of it.
-  final Duration frameInterval;
+  /// Encoder frame rate requested from the device.
+  final int frameRate;
 
-  /// Stop after this many capture failures in a row.
-  static const _maxFailures = 5;
+  /// Encoder bit rate requested from the device, in bits per second.
+  final int bitRate;
 
-  final _videoController = StreamController<Uint8List>.broadcast();
+  static const _socketWait = Duration(seconds: 10);
+  static const _socketPoll = Duration(milliseconds: 250);
+  static const _firstFrameTimeout = Duration(seconds: 12);
+  static const _remoteNode = 'localabstract:scrcpy_grpc_socket';
 
-  /// The screenshot size, once the first JPEG arrived.
-  bool _live = false;
-
-  Future<void>? _capture;
-
-  /// Completes on [stop] so a waiting capture loop wakes up at once.
-  final _stopSignal = Completer<void>();
+  final _video = StreamController<Uint8List>.broadcast();
+  HarmonyScrcpyClient? _client;
+  int? _forwardedPort;
+  bool _started = false;
+  Uint8List? _lastKeyFrame;
+  String _lastDaemonLog = '';
 
   @override
-  Stream<Uint8List> get video => _videoController.stream;
-
-  /// Name of the device-side screenshot, per session.
-  late final String _remote =
-      '/data/local/tmp/simutil-stream-'
-      '${DateTime.now().microsecondsSinceEpoch}.jpeg';
+  Stream<Uint8List> get video => _video.stream;
 
   @override
   Future<void> start() async {
@@ -101,80 +73,203 @@ class _HarmonyDeviceSession extends HarmonySessionBase
     try {
       await readScreenSize();
     } catch (_) {
-      // Locked screens and old builds may not answer dumpLayout; the first
-      // JPEG supplies the size instead.
+      // dumpLayout may fail on a locked screen; the frame size is reported
+      // by the decoder anyway.
     }
-    if (isStopped) return;
-    _capture = _captureLoop();
-    if (width != null && height != null) {
-      _live = true;
-      emitLive();
+    _video.onListen = () {
+      final keyFrame = _lastKeyFrame;
+      if (keyFrame != null) _video.add(keyFrame);
+    };
+    try {
+      final candidates = await service.screenCastingLibraries(deviceId);
+      if (candidates.isEmpty) {
+        throw StateError(
+          'DevEco Studio has no screen-casting build for this device; '
+          'update DevEco Studio.',
+        );
+      }
+      String? failure;
+      for (final entry in candidates) {
+        if (isStopped) return;
+        try {
+          await service.pushScreenCastingLibrary(deviceId, entry: entry);
+          if (isStopped) return;
+          if (!await _startDaemon()) {
+            failure =
+                '${_entryName(entry)} did not start the daemon'
+                '${_lastDaemonLog.isEmpty ? '' : ': $_lastDaemonLog'}';
+            continue;
+          }
+          if (isStopped) return;
+          await _connect();
+          failure = null;
+          break;
+        } catch (error) {
+          failure = '${_entryName(entry)}: ${_message(error)}';
+        }
+      }
+      if (failure != null) {
+        throw StateError('Could not stream this HarmonyOS device: $failure');
+      }
+    } catch (error) {
+      await fail(_message(error));
     }
   }
 
-  Future<void> _captureLoop() async {
-    Directory? temp;
-    var failures = 0;
-    try {
-      temp = await Directory.systemTemp.createTemp('simutil_harmony_stream');
-      final local = '${temp.path}/frame.jpeg';
-      while (!isStopped) {
-        try {
-          final shot = await service.shell(hdcKey, [
-            'snapshot_display',
-            '-t',
-            'jpeg',
-            '-f',
-            _remote,
-          ]);
-          if (!shot.success) {
-            throw StateError('snapshot_display failed: ${shot.stderr}');
-          }
-          await service.receiveFile(
-            deviceId: hdcKey,
-            remote: _remote,
-            local: local,
-          );
-          final bytes = await File(local).readAsBytes();
-          final size = parseJpegSize(bytes);
-          if (size != null) {
-            width = size.$1;
-            height = size.$2;
-          }
-          if (!_live) {
-            _live = true;
-            emitLive();
-          }
-          if (!_videoController.isClosed) _videoController.add(bytes);
-          failures = 0;
-        } catch (error) {
-          if (++failures >= _maxFailures) {
-            // Report and leave; stop() would await this loop.
-            emit(SessionFailed('$error'));
-            return;
-          }
-        }
-        await Future.any([
-          Future<void>.delayed(frameInterval),
-          _stopSignal.future,
-        ]);
-      }
-    } finally {
-      try {
-        await service.shell(hdcKey, ['rm', '-f', _remote]);
-      } catch (_) {
-        // The device may be gone already.
-      }
-      await temp?.delete(recursive: true);
+  static String _entryName(String entry) => entry.split('/').last;
+
+  String _message(Object error) => switch (error) {
+    StateError(:final message) => message,
+    _ => '$error',
+  };
+
+  /// Restarts the extension daemon and waits for its gRPC socket.
+  ///
+  /// A daemon that once served a stream stops its writer until it is
+  /// restarted, and a build that loads on a device can still fail to serve,
+  /// so callers try candidates until this returns true.
+  Future<bool> _startDaemon() async {
+    // A suspended screen cannot be mirrored (the encoder's buffer requests
+    // fail); DevEco wakes the device the same way.
+    await service.shell(hdcKey, ['power-shell', 'wakeup']);
+    await service.shell(hdcKey, [
+      'sh',
+      '-c',
+      'kill -9 \$(pidof uitest) 2>/dev/null; exit 0',
+    ]);
+    // The old daemon releases its virtual screen asynchronously; starting a
+    // new one too early leaves the encoder without frames.
+    for (var i = 0; i < 20; i++) {
+      final running = await service.shell(hdcKey, ['pidof', 'uitest']);
+      if (running.stdout.trim().isEmpty) break;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final launch =
+        'cd /data/local/tmp && /system/bin/uitest start-daemon singleness '
+        '--extension-name libscreen_casting.z.so '
+        '-scale 1 -frameRate $frameRate -bitRate $bitRate -p 5000 '
+        '-iFrameInterval 2000 -repeatInterval 33 '
+        '>/data/local/tmp/simutil-scrcpy.log 2>&1 &';
+    await service.shell(hdcKey, ['sh', '-c', launch]);
+    final deadline = DateTime.now().add(_socketWait);
+    while (!isStopped) {
+      final reply = await service.shell(hdcKey, ['cat', '/proc/net/unix']);
+      if (reply.stdout.contains('scrcpy_grpc_socket')) return true;
+      if (DateTime.now().isAfter(deadline)) {
+        final log = await service.shell(hdcKey, [
+          'cat',
+          '/data/local/tmp/simutil-scrcpy.log',
+        ]);
+        _lastDaemonLog = log.stdout.trim();
+        return false;
+      }
+      await Future<void>.delayed(_socketPoll);
+      if (isStopped) return false;
+    }
+    return false;
+  }
+
+  /// Forwards a free local port and opens the gRPC stream.
+  Future<void> _connect() async {
+    var port = await _freePort();
+    var forwarded = false;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      forwarded = await service.forwardPort(
+        deviceId: hdcKey,
+        localPort: port,
+        remoteNode: _remoteNode,
+      );
+      if (forwarded) break;
+      port = await _freePort();
+    }
+    if (!forwarded) {
+      throw StateError('Could not forward a port to the screen-casting daemon');
+    }
+    _forwardedPort = port;
+    final client = _client = HarmonyScrcpyClient(port);
+    final firstFrame = Completer<void>();
+    final subscription = client.video.listen(
+      (frame) {
+        _lastKeyFrame = frame;
+        if (!_video.isClosed) _video.add(frame);
+        if (!firstFrame.isCompleted) firstFrame.complete();
+      },
+      onError: (Object error) {
+        if (!firstFrame.isCompleted) firstFrame.completeError(error);
+      },
+    );
+    await client.start();
+    try {
+      await firstFrame.future.timeout(_firstFrameTimeout);
+    } on TimeoutException {
+      await subscription.cancel();
+      await client.close();
+      _client = null;
+      await service.removeForwardPort(
+        deviceId: hdcKey,
+        localPort: port,
+        remoteNode: _remoteNode,
+      );
+      _forwardedPort = null;
+      throw StateError(
+        'The screen-casting daemon accepted the connection but sent no '
+        'frames; try again, or check /data/local/tmp/simutil-scrcpy.log',
+      );
+    }
+    if (isStopped) {
+      await subscription.cancel();
+      return;
+    }
+    _started = true;
+    emitLive();
+  }
+
+  Future<int> _freePort() async {
+    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = socket.port;
+    await socket.close();
+    return port;
+  }
+
+  @override
+  void requestKeyFrame() {
+    unawaited(
+      _client?.requestKeyFrame().catchError((Object _) {
+        // The server may have stopped already; the stream reports the end.
+      }),
+    );
   }
 
   @override
   Future<void> stop() async {
     markStopped();
-    if (!_stopSignal.isCompleted) _stopSignal.complete();
-    await _capture;
-    await _videoController.close();
+    final client = _client;
+    _client = null;
+    if (client != null) {
+      if (_started) {
+        try {
+          await client.end();
+        } catch (_) {
+          // The daemon may already be gone.
+        }
+      }
+      await client.close();
+    }
+    final port = _forwardedPort;
+    _forwardedPort = null;
+    if (port != null) {
+      try {
+        await service.removeForwardPort(
+          deviceId: hdcKey,
+          localPort: port,
+          remoteNode: _remoteNode,
+        );
+      } catch (_) {
+        // The device may be disconnected.
+      }
+    }
+    if (!_video.isClosed) await _video.close();
     await super.stop();
   }
 }

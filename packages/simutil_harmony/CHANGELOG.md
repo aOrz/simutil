@@ -22,6 +22,13 @@
   `DeviceSession`, so HarmonyOS devices stream in the desktop app. Emulators
   publish RGBA frames in a POSIX shared-memory segment (`-streamOutput`,
   `SharedFrameSegment`, RGB888 written into a `SharedFrameTexture`); phones
-  stream JPEG screenshots polled through `snapshot_display`. `launchDevice`
-  passes `-streamOutput`, and `hdcKeyFor` is part of the service interface.
+  stream H.264 through DevEco Studio's screen-casting extension:
+  `HarmonyDeviceService.screenCastingLibraries` /
+  `pushScreenCastingLibrary` push the extension and its `agent.so`,
+  `HarmonyDeviceSession` starts the `uitest` daemon and forwards
+  `scrcpy_grpc_socket`, and `HarmonyScrcpyClient` (with
+  `HarmonyVideoAssembler`) feeds `simutil_h264`'s `H264Decoder`.
+  `launchDevice` passes `-streamOutput`, and `hdcKeyFor` is part of the
+  service interface; `removeForwardPort` takes the remote node so `hdc`
+  removes the rule.
 - `Emulator -list -details` JSON and `hdc list targets` output parsers.

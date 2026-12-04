@@ -12,6 +12,7 @@ resolution: workspace
 
 dependencies:
   ffi: ^2.1.0
+  grpc: ^5.1.0
   simutil_core: ^1.5.0
 
 dev_dependencies:
