@@ -6,6 +6,7 @@ import 'package:simutil_core/simutil_core.dart';
 import 'package:simutil_harmony/src/harmony_device_service.dart';
 import 'package:simutil_harmony/src/session/harmony_emulator_session.dart';
 import 'package:simutil_harmony/src/session/harmony_scrcpy_client.dart';
+import 'package:simutil_harmony/src/uitest_input_rpc.dart';
 
 /// Streams a HarmonyOS phone or tablet over `hdc` and the screen-casting
 /// extension DevEco Studio's mirroring uses.
@@ -14,7 +15,8 @@ import 'package:simutil_harmony/src/session/harmony_scrcpy_client.dart';
 /// `uitest` extension daemon, forwards its `scrcpy_grpc_socket` and connects
 /// to `ScrcpyService.onStart`. The server sends H.264 Annex-B access units
 /// (SPS/PPS configuration, then an IDR key frame, then deltas), which [video]
-/// exposes for `H264Decoder`. Input still goes through `uitest uiInput`.
+/// exposes for `H264Decoder`. Touch input goes through the `uitest` agent's
+/// RPC socket when it answers, and through `uitest uiInput` otherwise.
 abstract interface class HarmonyDeviceSession implements DeviceSession {
   /// Creates a session for a physical HarmonyOS [deviceId].
   factory HarmonyDeviceSession({
@@ -27,6 +29,11 @@ abstract interface class HarmonyDeviceSession implements DeviceSession {
   /// H.264 Annex-B access units, key frames prefixed with SPS/PPS. A late
   /// listener first receives the latest key frame.
   Stream<Uint8List> get video;
+
+  /// The low-latency input connection serving touches, once it has come up;
+  /// null while it starts, and for good when the agent is unavailable (the
+  /// session then injects through `uitest uiInput`).
+  UitestInputRpc? get inputRpc;
 
   /// Asks the device for a fresh key frame.
   void requestKeyFrame();
@@ -223,6 +230,30 @@ class _HarmonyDeviceSession extends HarmonySessionBase
     }
     _started = true;
     emitLive();
+    // The screen-casting daemon is a separate `uitest` process; a second,
+    // agent-serving daemon next to it takes over touch input, which is far
+    // faster than `uitest uiInput`. Until it answers, touches fall back.
+    unawaited(_startInputRpc());
+  }
+
+  Future<void> _startInputRpc() async {
+    final rpc = UitestInputRpc(deviceId: deviceId, service: service);
+    try {
+      if (!await rpc.start()) return;
+    } catch (_) {
+      return;
+    }
+    if (isStopped) {
+      await rpc.dispose();
+      return;
+    }
+    inputRpc = rpc;
+    // stop() may have run while the connection was coming up; take the
+    // client back so the forward does not leak.
+    if (isStopped) {
+      inputRpc = null;
+      await rpc.dispose();
+    }
   }
 
   Future<int> _freePort() async {
@@ -244,6 +275,15 @@ class _HarmonyDeviceSession extends HarmonySessionBase
   @override
   Future<void> stop() async {
     markStopped();
+    final rpc = inputRpc;
+    inputRpc = null;
+    if (rpc != null) {
+      try {
+        await rpc.dispose();
+      } catch (_) {
+        // The device may be gone already.
+      }
+    }
     final client = _client;
     _client = null;
     if (client != null) {

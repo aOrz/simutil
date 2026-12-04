@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HarmonyOS support, first phase: `simutil harmony` lists HarmonyOS phones and DevEco emulators, takes screenshots, installs `.hap` packages, prints `hilog` and creates, starts, stops or deletes emulators.
 - HarmonyOS devices appear in the desktop app and stream live at full rate: DevEco emulators send frames directly, and phones use Huawei's own screen mirroring (H.264). Taps, swipes and buttons work in both, and launching an emulator from SimUtil now turns on its frame output.
 - The MCP server gains `harmony_list_devices`, `harmony_screenshot` and `harmony_tap` so agents can drive HarmonyOS devices.
+- Touching a streamed screen shows a dot under your pointer the moment you touch down, so taps no longer look ignored while the video catches up.
+
+### Changed
+
+- Touches and drags on a HarmonyOS phone now follow the mouse: input goes over a fast always-on connection to the device instead of one command per gesture, and a drag that leaves the connection is replayed at your own dragging speed.
 
 ## [1.3.0] - 2026-11-21
 

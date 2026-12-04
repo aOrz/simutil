@@ -608,6 +608,35 @@ void main() {
         '4',
       ]);
 
+      // The pointer's own pace is passed on so a slow drag animates slowly.
+      await svc.swipe(
+        '192.168.31.9:40817',
+        fromX: 1,
+        fromY: 2,
+        toX: 3,
+        toY: 4,
+        speed: 300,
+      );
+      expect(calls.last.arguments.sublist(calls.last.arguments.length - 6), [
+        'swipe',
+        '1',
+        '2',
+        '3',
+        '4',
+        '300',
+      ]);
+
+      // Out-of-range speeds are clamped to what `uitest` accepts.
+      await svc.swipe(
+        '192.168.31.9:40817',
+        fromX: 1,
+        fromY: 2,
+        toX: 3,
+        toY: 4,
+        speed: 999999999,
+      );
+      expect(calls.last.arguments.last, '40000');
+
       await svc.keyEvent('192.168.31.9:40817', 'Back');
       expect(calls.last.arguments.sublist(calls.last.arguments.length - 2), [
         'keyEvent',

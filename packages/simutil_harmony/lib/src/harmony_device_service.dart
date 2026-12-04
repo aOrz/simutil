@@ -123,12 +123,17 @@ abstract interface class HarmonyDeviceService implements DeviceService {
   Future<void> tapWidget(String deviceId, String widgetId);
 
   /// Swipes from ([fromX], [fromY]) to ([toX], [toY]).
+  ///
+  /// [speed] is the finger's speed in pixels per second (200–40000); without
+  /// it the device animates the swipe at its default speed, which makes a
+  /// slow drag end in a fast jump. Emulators ignore it.
   Future<void> swipe(
     String deviceId, {
     required int fromX,
     required int fromY,
     required int toX,
     required int toY,
+    int? speed,
   });
 
   /// Sends a key such as `Back`, `Home`, `Power`, `VolumeUp` or a key code.
@@ -192,6 +197,15 @@ abstract interface class HarmonyDeviceService implements DeviceService {
     String? jarPath,
     String? entry,
   });
+
+  /// Makes sure the `uitest` agent (`agent.so`) is on the device and the
+  /// test-mode parameter it needs is set, so a plain `uitest start-daemon`
+  /// serves the agent's low-latency input RPC.
+  ///
+  /// Returns whether the agent is present; false means DevEco Studio's
+  /// mirroring jar (which carries the agent) is unavailable. The proprietary
+  /// library stays on the device and is never bundled with SimUtil.
+  Future<bool> ensureUitestAgent(String deviceId, {String? jarPath});
 }
 
 /// Files that hold an emulator instance's mutable state; wiping them is the
@@ -1018,12 +1032,26 @@ class _HarmonyDeviceService implements HarmonyDeviceService {
     required int fromY,
     required int toX,
     required int toY,
+    int? speed,
   }) async {
     if (await _isEmulatorInstance(deviceId)) {
       await _emulatorCommand(deviceId, ['-slide', '$fromX $fromY $toX $toY']);
       return;
     }
-    await _uiInput(deviceId, ['swipe', '$fromX', '$fromY', '$toX', '$toY']);
+    final clamped = switch (speed) {
+      null => null,
+      < 200 => 200,
+      > 40000 => 40000,
+      _ => speed,
+    };
+    await _uiInput(deviceId, [
+      'swipe',
+      '$fromX',
+      '$fromY',
+      '$toX',
+      '$toY',
+      if (clamped != null) '$clamped',
+    ]);
   }
 
   @override
@@ -1296,26 +1324,53 @@ class _HarmonyDeviceService implements HarmonyDeviceService {
     return left.group(2)!.compareTo(right.group(2)!);
   }
 
-  /// Pushes `agent.so` when the device has none; `uitest` loads it for the
-  /// extension's process.
-  Future<void> _pushAgentIfMissing(String key, String jar, String temp) async {
+  @override
+  Future<bool> ensureUitestAgent(String deviceId, {String? jarPath}) async {
+    final key = await hdcKeyFor(deviceId);
+    // The agent's injections only take effect with test mode on, the same
+    // parameter DevEco's tooling sets.
+    await _hdc(
+      ['shell', 'param', 'set', 'persist.ace.testmode.enabled', '1'],
+      deviceId: key,
+      swallowErrors: true,
+    );
+    final jar = jarPath ?? _scrcpyJar();
+    if (jar == null) return _hasAgent(key);
+    final temp = await Directory.systemTemp.createTemp('simutil_harmony_so');
+    try {
+      return await _pushAgentIfMissing(key, jar, temp.path);
+    } finally {
+      await temp.delete(recursive: true);
+    }
+  }
+
+  /// Whether `agent.so` is already on the device.
+  Future<bool> _hasAgent(String key) async {
     const remote = '/data/local/tmp/agent.so';
     final present = await _hdc(
       ['shell', 'ls', remote],
       deviceId: key,
       swallowErrors: true,
     );
-    if (present.success && present.stdout.contains(remote)) return;
+    return present.success && present.stdout.contains(remote);
+  }
+
+  /// Pushes `agent.so` when the device has none; `uitest` loads it for the
+  /// extension's process. Returns whether the agent is on the device now.
+  Future<bool> _pushAgentIfMissing(String key, String jar, String temp) async {
+    const remote = '/data/local/tmp/agent.so';
+    if (await _hasAgent(key)) return true;
     const entry = 'uitest_agent_1.2.6.so';
     final extracted = await _exec.run(
       'unzip',
       arguments: ['-o', '-j', jar, entry, '-d', temp],
       timeout: const Duration(seconds: 30),
     );
-    if (!extracted.success) return;
+    if (!extracted.success) return false;
     final local = File('$temp/$entry');
-    if (!local.existsSync()) return;
+    if (!local.existsSync()) return false;
     await sendFile(deviceId: key, local: local.path, remote: remote);
+    return true;
   }
 
   /// DevEco's screen-mirroring jar, newest version first.

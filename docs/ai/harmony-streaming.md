@@ -14,6 +14,12 @@ Both inject input through `HarmonyDeviceService.tap` / `swipe` / `keyEvent` /
 (`127.0.0.1:5555`); that keeps input on the fast `uitest uiInput` path instead
 of restarting the Emulator CLI for every touch.
 
+`uitest uiInput` still spawns a process per gesture (~300 ms round-trip), too
+slow for drags on a phone. Phones therefore also start the agent RPC below,
+which injects in single-digit milliseconds and falls back to `uiInput` when
+the agent is unavailable; the fallback drag passes the pointer's own speed
+(`swipe(speed:)`) so the device animates it as long as the user dragged.
+
 Recording is not implemented; `startRecording` throws `UnsupportedError`.
 
 ## Emulator: `-streamOutput` shared memory
@@ -99,11 +105,12 @@ cd /data/local/tmp && /system/bin/uitest start-daemon singleness \
 ```
 
 The daemon logs `Server Listening on Unix Abstract Socket:
-scrcpy_grpc_socket` and `/proc/net/unix` then lists
-`@scrcpy_grpc_socket` next to `@uitest_socket`. The session polls
-`/proc/net/unix` for it. The daemon must be restarted for every session: after
-its gRPC stream ends it logs `Server has called stop.` and never resumes its
-encoder.
+scrcpy_grpc_socket` and `/proc/net/unix` then lists `@scrcpy_grpc_socket`.
+The session polls `/proc/net/unix` for it. The daemon must be restarted for
+every session: after its gRPC stream ends it logs `Server has called stop.`
+and never resumes its encoder. Only the extension named on the command line
+loads, so this daemon serves no `@uitest_socket`; the input RPC below runs
+as a second daemon next to it.
 
 ### Transport
 
@@ -154,6 +161,48 @@ with both libraries in place and a freshly restarted daemon it streams
 frames. The Dart client therefore uses `grpc-dart` with the paths above
 rather than a bespoke HTTP/2 client. If a future device returns
 UNIMPLEMENTED again, check the pushed library build and `agent.so` first.
+
+## Phones: touch input over the agent RPC
+
+`uitest uiInput` costs a process spawn per gesture (~300 ms; five
+back-to-back taps ≈ 1.9 s), which is why drags felt detached from the
+mouse. The `uitest` daemon also serves a framed JSON RPC — the protocol
+DevEco's tooling and the hypium agent speak — and a touch event
+round-trips in single-digit milliseconds over it.
+
+`UitestInputRpc` (`uitest_input_rpc.dart`) drives that protocol:
+
+1. `HarmonyDeviceService.ensureUitestAgent` makes sure `agent.so` is in
+   `/data/local/tmp` (pushed from DevEco's `hosScrcpy-*.jar`, never bundled)
+   and `persist.ace.testmode.enabled` is 1 — the agent's injections need
+   test mode.
+2. A plain `uitest start-daemon singleness` runs next to the screen-casting
+   daemon (two processes; only the first `--extension-name` is used, so one
+   daemon cannot serve both sockets). The plain daemon auto-loads
+   `agent.so` and serves `@uitest_socket`.
+3. `hdc fport tcp:<localPort> localabstract:uitest_socket`; a forward left
+   by an earlier run keeps its hdc entry but no listener, so the client
+   removes and re-adds it before connecting.
+4. Requests are framed:
+
+   ```
+   _uitestkit_rpc_message_head_ <u32 session id> <u32 body length>
+   <JSON body> _uitestkit_rpc_message_tail_
+   ```
+
+   with body
+   `{"module":"com.ohos.devicetest.hypiumApiHelper","method":"Gestures",
+   "params":{"api":"touchDown"|"touchMove"|"touchUp","args":{"x":…,"y":…}}}`.
+   The reply frame echoes the session id; session id `1` makes the agent
+   reply without the markers, so the client never uses it. `callHypiumApi`
+   with `Driver.create` is the side-effect-free ping.
+
+`HarmonyDeviceSession` starts the RPC after the stream is live (a second or
+two, not blocking the video) and `HarmonySessionBase.touch` then sends
+down/move/up as the pointer moves (moves throttled to 12 ms). If the
+connection dies mid-gesture, the release falls back to a `uiInput` swipe at
+the pointer's own speed instead of losing the gesture. Measured on a Pura X
+over USB: 1–11 ms per touch event, 3–7 ms per tap, five taps in ~20 ms.
 
 ### Verification
 

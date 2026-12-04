@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:simutil_core/simutil_core.dart';
 import 'package:simutil_harmony/src/harmony_device_service.dart';
 import 'package:simutil_harmony/src/session/frame_memory.dart';
+import 'package:simutil_harmony/src/uitest_input_rpc.dart';
 
 /// Size of one frame a [HarmonyEmulatorSession] wrote into the shared file.
 typedef HarmonyFrame = ({
@@ -28,15 +30,22 @@ String harmonyFrameSegmentName(String deviceId) {
 /// emulator's own CLI and the device's `uitest uiInput`.
 abstract class HarmonySessionBase implements DeviceSession {
   /// Creates the session for [deviceId] using [service] for input and size.
+  ///
+  /// [clock] replaces `DateTime.now` in tests, so gesture timing is
+  /// deterministic.
   HarmonySessionBase({
     required this.deviceId,
     required HarmonyDeviceService service,
-  }) : _service = service;
+    DateTime Function()? clock,
+  }) : _service = service,
+       _now = clock ?? DateTime.now;
 
   @override
   final String deviceId;
 
   final HarmonyDeviceService _service;
+
+  final DateTime Function() _now;
 
   /// The device service input and sizes go through.
   HarmonyDeviceService get service => _service;
@@ -113,42 +122,119 @@ abstract class HarmonySessionBase implements DeviceSession {
   double? _downX;
   double? _downY;
 
+  /// When the pointer went down, for the fallback drag's speed.
+  DateTime? _downAt;
+
+  /// When the last RPC move was sent, to throttle pointer-event floods.
+  DateTime? _lastMoveSent;
+
+  /// Whether the current gesture started over the RPC connection, so its
+  /// release has to go the same way (or fall back to a replayed drag).
+  var _rpcGesture = false;
+
+  /// The low-latency input connection, set by a session that could start
+  /// one; touches go through it while [UitestInputRpc.isReady].
+  UitestInputRpc? inputRpc;
+
+  /// How close pointer moves may be sent to each other over the RPC; closer
+  /// events are coalesced into the next one.
+  static const _moveInterval = Duration(milliseconds: 12);
+
   @override
   void touch(TouchPhase phase, double x, double y) {
     final (w, h) = (width, height);
     if (w == null || h == null) return;
+    final px = (x * w).round();
+    final py = (y * h).round();
     switch (phase) {
       case TouchPhase.down:
         _downX = x;
         _downY = y;
+        _downAt = _now();
+        _lastMoveSent = null;
+        final rpc = inputRpc;
+        _rpcGesture = rpc != null && rpc.isReady;
+        if (_rpcGesture) {
+          _pending = _pending.then((_) => rpc!.touchDown(px, py));
+          _ignoreInputErrors();
+        }
       case TouchPhase.move:
-        break;
+        // The fallback path replays the whole gesture on release, so moves
+        // only matter while the RPC connection is live.
+        if (!_rpcGesture) return;
+        final rpc = inputRpc;
+        if (rpc == null || !rpc.isReady) return;
+        final now = _now();
+        final last = _lastMoveSent;
+        if (last != null && now.difference(last) < _moveInterval) return;
+        _lastMoveSent = now;
+        _pending = _pending.then((_) => rpc.touchMove(px, py));
+        _ignoreInputErrors();
       case TouchPhase.up:
         final key = hdcKey;
         final fromX = _downX;
         final fromY = _downY;
+        final downAt = _downAt;
         _downX = null;
         _downY = null;
+        _downAt = null;
+        _lastMoveSent = null;
         if (fromX == null || fromY == null) return;
         final startX = (fromX * w).round();
         final startY = (fromY * h).round();
         final endX = (x * w).round();
         final endY = (y * h).round();
         final moved = (x - fromX).abs() > 0.01 || (y - fromY).abs() > 0.01;
-        _pending = _pending.then((_) {
-          if (moved) {
-            return _service.swipe(
-              key,
-              fromX: startX,
-              fromY: startY,
-              toX: endX,
-              toY: endY,
-            );
+        final duration = downAt == null
+            ? null
+            : _now().difference(downAt);
+        final speed = dragSpeed(startX, startY, endX, endY, duration);
+        final overRpc = _rpcGesture;
+        _rpcGesture = false;
+        _pending = _pending.then((_) async {
+          final rpc = inputRpc;
+          if (!overRpc || rpc == null || !rpc.isReady) {
+            // Replay the whole gesture with the pointer's own pace.
+            if (moved) {
+              await _service.swipe(
+                key,
+                fromX: startX,
+                fromY: startY,
+                toX: endX,
+                toY: endY,
+                speed: speed,
+              );
+            } else {
+              await _service.tap(key, endX, endY);
+            }
+            return;
           }
-          return _service.tap(key, endX, endY);
+          // Catch the pointer up to where it actually was released, then
+          // lift it. The readiness check runs after the queued down, so a
+          // connection that died under the finger falls back instead of
+          // losing the gesture.
+          if (moved) await rpc.touchMove(endX, endY);
+          await rpc.touchUp(endX, endY);
         });
         _ignoreInputErrors();
     }
+  }
+
+  /// The fallback drag's speed: the pointer's own, so the device animates
+  /// the drag as long as the user held the pointer, in the tool's range.
+  static int? dragSpeed(
+    int startX,
+    int startY,
+    int endX,
+    int endY,
+    Duration? duration,
+  ) {
+    if (duration == null || duration.inMilliseconds <= 0) return null;
+    final dx = endX - startX;
+    final dy = endY - startY;
+    final distance = math.sqrt((dx * dx + dy * dy).toDouble());
+    final seconds = duration.inMicroseconds / 1e6;
+    return (distance / seconds).round();
   }
 
   /// Serializes input calls so a fast drag cannot overtake its tap.

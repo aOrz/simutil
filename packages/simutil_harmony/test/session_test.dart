@@ -11,7 +11,7 @@ class _FakeService implements HarmonyDeviceService {
 
   final (int, int) size;
   final taps = <(int, int)>[];
-  final swipes = <(int, int, int, int)>[];
+  final swipes = <(int, int, int, int, int?)>[];
   final keys = <String>[];
   final texts = <String>[];
 
@@ -35,7 +35,8 @@ class _FakeService implements HarmonyDeviceService {
     required int fromY,
     required int toX,
     required int toY,
-  }) async => swipes.add((fromX, fromY, toX, toY));
+    int? speed,
+  }) async => swipes.add((fromX, fromY, toX, toY, speed));
 
   @override
   Future<void> keyEvent(String deviceId, String key) async => keys.add(key);
@@ -50,14 +51,52 @@ class _FakeService implements HarmonyDeviceService {
 
 /// The shared input plumbing without touching a device.
 class _TestSession extends HarmonySessionBase {
-  _TestSession(HarmonyDeviceService service)
-    : super(deviceId: 'device', service: service);
+  _TestSession(
+    HarmonyDeviceService service, {
+    DateTime Function()? clock,
+  }) : super(
+          deviceId: 'device',
+          service: service,
+          clock: clock ?? (() => DateTime.fromMillisecondsSinceEpoch(0)),
+        );
 
   @override
   Future<void> start() async {}
 
   @override
   Future<void> stop() async => markStopped();
+}
+
+/// A [UitestInputRpc] that records gestures and can drop mid-gesture.
+class _FakeRpc implements UitestInputRpc {
+  @override
+  final deviceId = 'device';
+
+  final gestures = <(String, int, int)>[];
+  var failAfterDown = false;
+
+  @override
+  bool get isReady => !_dead;
+  var _dead = false;
+
+  @override
+  Future<bool> start() async => true;
+
+  @override
+  Future<void> touchDown(int x, int y) async {
+    gestures.add(('touchDown', x, y));
+    if (failAfterDown) _dead = true;
+  }
+
+  @override
+  Future<void> touchMove(int x, int y) async =>
+      gestures.add(('touchMove', x, y));
+
+  @override
+  Future<void> touchUp(int x, int y) async => gestures.add(('touchUp', x, y));
+
+  @override
+  Future<void> dispose() async {}
 }
 
 List<int> _varint(int value) {
@@ -303,9 +342,98 @@ void main() {
       await pumpEventQueue();
 
       expect(service.taps, [(10, 40)]);
-      expect(service.swipes, [(10, 40, 50, 120)]);
+      // A gesture with no measurable duration keeps the device's default
+      // swipe speed.
+      expect(service.swipes.single, (10, 40, 50, 120, null));
       expect(service.keys, ['back']);
       expect(service.texts, ['hi']);
+    });
+
+    test("a slow drag replays at the pointer's own speed", () async {
+      final service = _FakeService(size: (100, 200));
+      var ms = 0;
+      final session = _TestSession(
+        service,
+        clock: () => DateTime.fromMillisecondsSinceEpoch(ms),
+      )
+        ..width = 100
+        ..height = 200
+        ..touch(TouchPhase.down, 0.1, 0.2);
+      // The user held the pointer for a second while dragging 89 px.
+      ms = 1000;
+      session
+        ..touch(TouchPhase.move, 0.3, 0.4)
+        ..touch(TouchPhase.up, 0.5, 0.6);
+      await pumpEventQueue();
+
+      expect(service.swipes.single, (10, 40, 50, 120, 89));
+    });
+
+    test("dragSpeed follows the pointer's own pace", () {
+      // 300 px over 1 s is a slow, visible drag.
+      expect(
+        HarmonySessionBase.dragSpeed(0, 0, 0, 300, const Duration(seconds: 1)),
+        300,
+      );
+      // No duration to measure: leave the speed to the device.
+      expect(HarmonySessionBase.dragSpeed(0, 0, 0, 300, null), isNull);
+      expect(
+        HarmonySessionBase.dragSpeed(0, 0, 0, 300, Duration.zero),
+        isNull,
+      );
+    });
+
+    test('a live RPC session streams the gesture as it happens', () async {
+      final service = _FakeService(size: (100, 200));
+      final rpc = _FakeRpc();
+      var ms = 0;
+      _TestSession(
+        service,
+        clock: () => DateTime.fromMillisecondsSinceEpoch(ms),
+      )
+        ..width = 100
+        ..height = 200
+        ..inputRpc = rpc
+        ..touch(TouchPhase.down, 0.1, 0.2)
+        ..touch(TouchPhase.move, 0.2, 0.3)
+        ..touch(TouchPhase.move, 0.3, 0.4)
+        ..touch(TouchPhase.up, 0.5, 0.6);
+      await pumpEventQueue();
+
+      // Down and up are always sent; the first move goes out immediately,
+      // the second (in the same instant) is throttled away, and the release
+      // replays the final position before lifting.
+      expect(rpc.gestures, [
+        ('touchDown', 10, 40),
+        ('touchMove', 20, 60),
+        ('touchMove', 50, 120),
+        ('touchUp', 50, 120),
+      ]);
+      // The CLI fallback is never used while the RPC answers.
+      expect(service.taps, isEmpty);
+      expect(service.swipes, isEmpty);
+    });
+
+    test('a gesture that started on the RPC falls back when it dies', () async {
+      final service = _FakeService(size: (100, 200));
+      final rpc = _FakeRpc()..failAfterDown = true;
+      var ms = 0;
+      final session = _TestSession(
+        service,
+        clock: () => DateTime.fromMillisecondsSinceEpoch(ms),
+      )
+        ..width = 100
+        ..height = 200
+        ..inputRpc = rpc
+        ..touch(TouchPhase.down, 0.1, 0.2);
+      ms = 1000;
+      session.touch(TouchPhase.up, 0.5, 0.6);
+      await pumpEventQueue();
+
+      // The down went out over the RPC, then the connection died; the
+      // release is replayed as a drag at the pointer's own pace.
+      expect(rpc.gestures, [('touchDown', 10, 40)]);
+      expect(service.swipes.single, (10, 40, 50, 120, 89));
     });
 
     test('recording is not supported', () {

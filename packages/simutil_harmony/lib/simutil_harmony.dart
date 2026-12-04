@@ -14,3 +14,4 @@ export 'src/session/frame_memory.dart';
 export 'src/session/harmony_device_session.dart';
 export 'src/session/harmony_scrcpy_client.dart';
 export 'src/session/harmony_emulator_session.dart';
+export 'src/uitest_input_rpc.dart';

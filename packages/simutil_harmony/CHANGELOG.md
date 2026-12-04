@@ -32,3 +32,15 @@
   service interface; `removeForwardPort` takes the remote node so `hdc`
   removes the rule.
 - `Emulator -list -details` JSON and `hdc list targets` output parsers.
+- Touch input goes through the `uitest` agent's RPC (`UitestInputRpc`):
+  framed JSON requests over `@uitest_socket`, the same protocol DevEco's
+  tooling uses, round-trip in single-digit milliseconds instead of the
+  ~300 ms a `uitest uiInput` process costs. `HarmonyDeviceSession` starts
+  the agent-serving daemon next to the screen-casting one, sends
+  down/move/up as the pointer moves, and falls back to `uitest uiInput`
+  when the agent is unavailable; `HarmonyDeviceService.ensureUitestAgent`
+  pushes `agent.so` from DevEco's mirroring jar and sets
+  `persist.ace.testmode.enabled`.
+- `HarmonyDeviceService.swipe` takes `speed` in pixels per second
+  (clamped to the tool's 200–40000) and the fallback drag replays at the
+  pointer's own pace, so a slow drag no longer ends in a fast jump.
